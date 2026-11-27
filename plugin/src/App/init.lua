@@ -684,6 +684,12 @@ function App:startSession()
 			self:addNotification({
 				text = "Connecting to session...",
 			})
+		elseif status == ServeSession.Status.Reconnecting then
+			self:setState({
+				appStatus = AppStatus.Connecting,
+				connectingText = "Reconnecting…",
+				toolbarIcon = Assets.Images.PluginButton,
+			})
 		elseif status == ServeSession.Status.Connected then
 			self.knownProjects[details] = true
 			self:setPriorSyncInfo(host, port, details)
@@ -738,66 +744,74 @@ function App:startSession()
 		end
 	end)
 
-	serveSession:setConfirmCallback(function(instanceMap, patch, serverInfo)
-		if PatchSet.isEmpty(patch) then
-			Log.trace("Accepting patch without confirmation because it is empty")
+	serveSession:setConfirmCallback(function(instanceMap, patch, serverInfo, isReconnect, sameProject)
+		if isReconnect and sameProject then
+			Log.trace("Accepting recovery sync for the previously connected project")
 			return "Accept"
 		end
-
-		-- Play solo auto-connect does not require confirmation
-		if self:isAutoConnectPlaytestServerAvailable() then
-			Log.trace("Accepting patch without confirmation because play solo auto-connect is enabled")
-			return "Accept"
-		end
-
-		local confirmationBehavior = Settings:get("confirmationBehavior")
-		if confirmationBehavior == "Initial" then
-			-- Only confirm if we haven't synced this project yet this session
-			if self.knownProjects[serverInfo.projectName] then
-				Log.trace(
-					"Accepting patch without confirmation because project has already been connected and behavior is set to Initial"
-				)
+		-- Recovering into another project always needs a decision, even when
+		-- the normal confirmation preference would accept the initial patch.
+		if not isReconnect then
+			if PatchSet.isEmpty(patch) then
+				Log.trace("Accepting patch without confirmation because it is empty")
 				return "Accept"
 			end
-		elseif confirmationBehavior == "Large Changes" then
-			-- Only confirm if the patch impacts many instances
-			if PatchSet.countInstances(patch) < Settings:get("largeChangesConfirmationThreshold") then
-				Log.trace(
-					"Accepting patch without confirmation because patch is small and behavior is set to Large Changes"
-				)
+
+			-- Play solo auto-connect does not require confirmation
+			if self:isAutoConnectPlaytestServerAvailable() then
+				Log.trace("Accepting patch without confirmation because play solo auto-connect is enabled")
 				return "Accept"
 			end
-		elseif confirmationBehavior == "Unlisted PlaceId" then
-			-- Only confirm if the current placeId is not in the servePlaceIds allowlist
-			if serverInfo.expectedPlaceIds then
-				local isListed = table.find(serverInfo.expectedPlaceIds, game.PlaceId) ~= nil
-				if isListed then
+
+			local confirmationBehavior = Settings:get("confirmationBehavior")
+			if confirmationBehavior == "Initial" then
+				-- Only confirm if we haven't synced this project yet this session
+				if self.knownProjects[serverInfo.projectName] then
 					Log.trace(
-						"Accepting patch without confirmation because placeId is listed and behavior is set to Unlisted PlaceId"
+						"Accepting patch without confirmation because project has already been connected and behavior is set to Initial"
 					)
 					return "Accept"
 				end
-			end
-		elseif confirmationBehavior == "Never" then
-			Log.trace("Accepting patch without confirmation because behavior is set to Never")
-			return "Accept"
-		end
-
-		-- The datamodel name gets overwritten by Studio, making confirmation of it intrusive
-		-- and unnecessary. This special case allows it to be accepted without confirmation.
-		if
-			PatchSet.hasAdditions(patch) == false
-			and PatchSet.hasRemoves(patch) == false
-			and PatchSet.containsOnlyInstance(patch, instanceMap, game)
-		then
-			local datamodelUpdates = PatchSet.getUpdateForInstance(patch, instanceMap, game)
-			if
-				datamodelUpdates ~= nil
-				and next(datamodelUpdates.changedProperties) == nil
-				and datamodelUpdates.changedClassName == nil
-			then
-				Log.trace("Accepting patch without confirmation because it only contains a datamodel name change")
+			elseif confirmationBehavior == "Large Changes" then
+				-- Only confirm if the patch impacts many instances
+				if PatchSet.countInstances(patch) < Settings:get("largeChangesConfirmationThreshold") then
+					Log.trace(
+						"Accepting patch without confirmation because patch is small and behavior is set to Large Changes"
+					)
+					return "Accept"
+				end
+			elseif confirmationBehavior == "Unlisted PlaceId" then
+				-- Only confirm if the current placeId is not in the servePlaceIds allowlist
+				if serverInfo.expectedPlaceIds then
+					local isListed = table.find(serverInfo.expectedPlaceIds, game.PlaceId) ~= nil
+					if isListed then
+						Log.trace(
+							"Accepting patch without confirmation because placeId is listed and behavior is set to Unlisted PlaceId"
+						)
+						return "Accept"
+					end
+				end
+			elseif confirmationBehavior == "Never" then
+				Log.trace("Accepting patch without confirmation because behavior is set to Never")
 				return "Accept"
+			end
+
+			-- The datamodel name gets overwritten by Studio, making confirmation of it intrusive
+			-- and unnecessary. This special case allows it to be accepted without confirmation.
+			if
+				PatchSet.hasAdditions(patch) == false
+				and PatchSet.hasRemoves(patch) == false
+				and PatchSet.containsOnlyInstance(patch, instanceMap, game)
+			then
+				local datamodelUpdates = PatchSet.getUpdateForInstance(patch, instanceMap, game)
+				if
+					datamodelUpdates ~= nil
+					and next(datamodelUpdates.changedProperties) == nil
+					and datamodelUpdates.changedClassName == nil
+				then
+					Log.trace("Accepting patch without confirmation because it only contains a datamodel name change")
+					return "Accept"
+				end
 			end
 		end
 
@@ -824,9 +838,8 @@ function App:startSession()
 		return self.confirmationEvent:Wait()
 	end)
 
-	serveSession:start()
-
 	self.serveSession = serveSession
+	serveSession:start()
 end
 
 function App:endSession()
@@ -934,6 +947,9 @@ function App:render()
 
 					Connecting = createPageElement(AppStatus.Connecting, {
 						text = self.state.connectingText,
+						onDisconnect = function()
+							self:endSession()
+						end,
 					}),
 
 					Connected = createPageElement(AppStatus.Connected, {
@@ -1030,7 +1046,7 @@ function App:render()
 				icon = Assets.Images.PluginButton,
 				bindable = true,
 				onTriggered = function()
-					if self.serveSession ~= nil and self.serveSession:getStatus() == ServeSession.Status.Connected then
+					if self.serveSession ~= nil then
 						self:endSession()
 					end
 				end,

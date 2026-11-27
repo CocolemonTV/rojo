@@ -23,6 +23,7 @@ local orderSwaps = require(script.Parent.orderSwaps)
 local Status = strict("Session.Status", {
 	NotStarted = "NotStarted",
 	Connecting = "Connecting",
+	Reconnecting = "Reconnecting",
 	Connected = "Connected",
 	Disconnected = "Disconnected",
 })
@@ -71,7 +72,7 @@ function ServeSession.new(options)
 	-- Declare self ahead of time to capture it in a closure
 	local self
 	local function onInstanceChanged(instance, propertyName)
-		if not self.__twoWaySync then
+		if not self.__twoWaySync or self.__status ~= Status.Connected then
 			return
 		end
 
@@ -79,7 +80,9 @@ function ServeSession.new(options)
 	end
 
 	local function onChangesFlushed(patch)
-		self.__apiContext:write(patch)
+		if self.__status == Status.Connected then
+			self.__apiContext:write(patch)
+		end
 	end
 
 	local instanceMap = InstanceMap.new(onInstanceChanged)
@@ -99,6 +102,7 @@ function ServeSession.new(options)
 
 	self = {
 		__status = Status.NotStarted,
+		__retryDelay = 0.5,
 		__apiContext = options.apiContext,
 		__twoWaySync = options.twoWaySync,
 		__reconciler = reconciler,
@@ -192,19 +196,34 @@ end
 function ServeSession:start()
 	self:__setStatus(Status.Connecting)
 	self:setLoadingText("Connecting to server...")
+	self:__connect()
+end
 
-	self.__apiContext
+function ServeSession:__connect()
+	self.__connectionPromise = self.__apiContext
 		:connect()
 		:andThen(function(serverInfo)
+			if self.__status == Status.Disconnected then
+				return
+			end
 			self:setLoadingText("Loading initial data from server...")
+			-- A restart changes every server ID. Clear old mappings before hydration,
+			-- while keeping the callbacks and batcher attached to this session.
+			self.__instanceMap:stop()
+			self.__changeBatcher:reset()
 			return self:__initialSync(serverInfo):andThen(function()
+				if self.__status == Status.Disconnected then
+					return
+				end
+				self.__projectName = serverInfo.projectName
+				self.__retryDelay = 0.5
 				self:setLoadingText("Starting sync loop...")
 				self:__setStatus(Status.Connected, serverInfo.projectName)
 				self:__applyGameAndPlaceId(serverInfo)
 
 				return self.__apiContext:connectWebSocket({
 					["messages"] = function(messagesPacket)
-						if self.__status == Status.Disconnected then
+						if self.__status ~= Status.Connected then
 							return
 						end
 
@@ -219,9 +238,27 @@ function ServeSession:start()
 			end)
 		end)
 		:catch(function(err)
-			if self.__status ~= Status.Disconnected then
-				self:__stopInternal(err)
+			if self.__status == Status.Disconnected then
+				return
 			end
+			if not Settings:get("autoReconnect") or self.__syncAborted then
+				self:__stopInternal(err)
+				return
+			end
+
+			Log.debug("Connection lost; retrying: {}", err)
+			self.__apiContext:disconnect()
+			self.__instanceMap:stop()
+			self.__changeBatcher:reset()
+			self:__setStatus(Status.Reconnecting)
+			self:setLoadingText("Reconnecting…")
+			local delay = self.__retryDelay
+			self.__retryDelay = math.min(delay * 2, 5)
+			self.__retryPromise = Promise.delay(delay):andThen(function()
+				if self.__status ~= Status.Disconnected then
+					self:__connect()
+				end
+			end)
 		end)
 end
 
@@ -505,6 +542,8 @@ function ServeSession:__initialSync(serverInfo)
 
 		if not success then
 			Log.error("Could not compute a diff to catch up to the Rojo server: {:#?}", catchUpPatch)
+			self.__syncAborted = true
+			return Promise.reject("Could not compute initial sync diff")
 		end
 
 		for _, update in catchUpPatch.updated do
@@ -512,6 +551,7 @@ function ServeSession:__initialSync(serverInfo)
 				-- Non-place projects will try to update the classname of game from DataModel to
 				-- something like Folder, ModuleScript, etc. This would fail, so we exit with a clear
 				-- message instead of crashing.
+				self.__syncAborted = true
 				return Promise.reject(
 					"Cannot sync a model as a place."
 						.. "\nEnsure Rojo is serving a project file that has a DataModel at the root of its tree and try again."
@@ -524,10 +564,20 @@ function ServeSession:__initialSync(serverInfo)
 
 		local userDecision = "Accept"
 		if self.__userConfirmCallback ~= nil then
-			userDecision = self.__userConfirmCallback(self.__instanceMap, catchUpPatch, serverInfo)
+			userDecision = self.__userConfirmCallback(
+				self.__instanceMap,
+				catchUpPatch,
+				serverInfo,
+				self.__projectName ~= nil,
+				self.__projectName == serverInfo.projectName
+			)
 		end
 
+		if self.__status == Status.Disconnected then
+			return Promise.resolve()
+		end
 		if userDecision == "Abort" then
+			self.__syncAborted = true
 			return Promise.reject("Aborted Rojo sync operation")
 		elseif userDecision == "Reject" then
 			if not self.__twoWaySync then
@@ -570,6 +620,12 @@ end
 
 function ServeSession:__stopInternal(err)
 	self:__setStatus(Status.Disconnected, err)
+	if self.__retryPromise then
+		self.__retryPromise:cancel()
+	end
+	if self.__connectionPromise then
+		self.__connectionPromise:cancel()
+	end
 	self.__apiContext:disconnect()
 	self.__instanceMap:stop()
 	self.__changeBatcher:stop()

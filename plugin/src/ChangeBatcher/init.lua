@@ -34,6 +34,10 @@ end
 
 function ChangeBatcher:stop()
 	self.__renderSteppedConnection:Disconnect()
+	self:reset()
+end
+
+function ChangeBatcher:reset()
 	self.__pendingPropertyChanges = {}
 end
 

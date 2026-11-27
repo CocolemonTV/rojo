@@ -131,7 +131,11 @@ function ApiContext:disconnect()
 
 	if self.__wsClient then
 		Log.trace("Closing WebSocket client")
-		self.__wsClient:Close()
+		-- A transport failure may already have disposed the client.
+		local ok, err = pcall(self.__wsClient.Close, self.__wsClient)
+		if not ok then
+			Log.debug("WebSocket was already closed: {}", err)
+		end
 	end
 	self.__wsClient = nil
 end
@@ -141,6 +145,8 @@ function ApiContext:setMessageCursor(index)
 end
 
 function ApiContext:connect()
+	self.__connected = true
+	self.__messageCursor = -1
 	local url = ("%s/api/rojo"):format(self.__baseUrl)
 
 	return Http.get(url)
@@ -223,7 +229,7 @@ function ApiContext:connectWebSocket(packetHandlers)
 	-- Convert HTTP/HTTPS URL to WS/WSS
 	url = url:gsub("^http://", "ws://"):gsub("^https://", "wss://")
 
-	return Promise.new(function(resolve, reject)
+	return Promise.new(function(resolve, reject, onCancel)
 		local success, wsClient =
 			pcall(HttpService.CreateWebStreamClient, HttpService, Enum.WebStreamClientType.WebSocket, {
 				Url = url,
@@ -235,11 +241,21 @@ function ApiContext:connectWebSocket(packetHandlers)
 		self.__wsClient = wsClient
 
 		local closed, errored, received
+		local function cleanup()
+			for _, connection in { closed, errored, received } do
+				connection:Disconnect()
+			end
+		end
+		onCancel(function()
+			cleanup()
+			pcall(wsClient.Close, wsClient)
+		end)
 
-		received = self.__wsClient.MessageReceived:Connect(function(msg)
+		received = wsClient.MessageReceived:Connect(function(msg)
 			local data = Http.msgpackDecode(msg)
 			if data.sessionId ~= self.__sessionId then
-				Log.warn("Received message with wrong session ID; ignoring")
+				cleanup()
+				reject("Server changed ID")
 				return
 			end
 
@@ -258,10 +274,8 @@ function ApiContext:connectWebSocket(packetHandlers)
 			end
 		end)
 
-		closed = self.__wsClient.Closed:Connect(function()
-			closed:Disconnect()
-			errored:Disconnect()
-			received:Disconnect()
+		closed = wsClient.Closed:Connect(function()
+			cleanup()
 
 			if self.__connected then
 				reject("WebSocket connection closed unexpectedly")
@@ -270,10 +284,8 @@ function ApiContext:connectWebSocket(packetHandlers)
 			end
 		end)
 
-		errored = self.__wsClient.Error:Connect(function(code, msg)
-			closed:Disconnect()
-			errored:Disconnect()
-			received:Disconnect()
+		errored = wsClient.Error:Connect(function(code, msg)
+			cleanup()
 
 			reject("WebSocket error: " .. code .. " - " .. msg)
 		end)

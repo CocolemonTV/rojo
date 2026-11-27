@@ -9,6 +9,7 @@ Use the following format:
 ## Unreleased
 
 * Fixed serve crashes when filesystem events arrive after files or directory trees have been removed, and stale watches after directory recreation.
+* Enabled automatic plugin recovery with bounded exponential backoff, cancelable reconnects, and automatic initial sync for the same project after a server restart.
 
 * Made a change to Rojo ([#0000])
 
