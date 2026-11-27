@@ -8,9 +8,6 @@ Use the following format:
 ```
 ## Unreleased
 
-* Fixed serve crashes when filesystem events arrive after files or directory trees have been removed, and stale watches after directory recreation.
-* Enabled automatic plugin recovery with bounded exponential backoff, cancelable reconnects, and automatic initial sync for the same project after a server restart.
-
 * Made a change to Rojo ([#0000])
 
 [#0000]:  https://github.com/rojo-rbx/rojo/pull/0000
@@ -34,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Fixed serve crashes when filesystem events arrive after files or directory trees have been removed, and stale watches after directory recreation.
+* Enabled automatic plugin recovery with bounded exponential backoff, cancelable reconnects, and automatic initial sync for the same project after a server restart.
 * Added place-matched automatic localhost connection, a one-time connection preference migration, and transient TestService attributes for MCP connection control and status.
 * Suppressed upstream update notifications for locally managed pipeline builds.
 

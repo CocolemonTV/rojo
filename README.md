@@ -12,6 +12,30 @@
 
 <hr />
 
+> [!NOTE]
+> **This is a fork: CocolemonTV/rojo, branch `pipeline-fixes`, version `7.7.1-pipeline.2`.**
+> It is upstream Rojo 7.7.1 plus three changes made for a Studio + AI-agent workflow, where files change
+> constantly and nobody wants to reconnect the plugin by hand. See [PIPELINE.md](PIPELINE.md) for usage.
+>
+> 1. **No more serve crash on file churn.** Upstream 7.7.1 could panic in `change_processor.rs` when a
+>    filesystem event arrived for a path that had already been deleted (for example, when a tool rewrites or
+>    replaces a folder). The fork resolves vanished paths through their surviving parent, keeps directory
+>    watches alive when a folder is deleted and recreated, and adds serve tests and a churn repro script
+>    (`scripts/repro-filesystem-churn.py`). Files: `src/change_processor.rs`, `crates/memofs/src/std_backend.rs`.
+> 2. **The plugin reconnects by itself.** If the server restarts or the connection drops, the plugin retries
+>    with bounded backoff (cancelable), and when it reconnects to the *same* project it resyncs without
+>    asking. A *different* project still asks for confirmation. Files: `plugin/src/ServeSession.lua`,
+>    `plugin/src/App/init.lua`, `plugin/src/ApiContext.lua`.
+> 3. **Auto-connect and agent control.** In Edit mode the plugin probes `localhost:34872` every 2 seconds
+>    and connects automatically when the project name matches the open place. Auto Connect and Auto
+>    Reconnect default to on (a one-time migration turns them on once). Agents such as Studio MCP can send
+>    `connect`, `disconnect` and `resync` through a `RojoCommand` attribute on TestService and read status
+>    attributes back. Upstream update notifications are hidden for these builds. Files:
+>    `plugin/src/ConnectionControl.lua`, `plugin/src/ConnectionSettings.lua`, `plugin/src/Version.lua`.
+>
+> Each change has tests (`cargo test`, plugin specs, `lune run scripts/test-reconnect.luau`). Listed in
+> [CHANGELOG.md](CHANGELOG.md) under Unreleased.
+
 **Rojo** is a tool designed to enable Roblox developers to use professional-grade software engineering tools.
 
 With Rojo, it's possible to use industry-leading tools like **Visual Studio Code** and **Git**.
