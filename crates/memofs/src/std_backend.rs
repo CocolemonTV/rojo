@@ -122,15 +122,67 @@ impl VfsBackend for StdBackend {
         {
             Ok(())
         } else {
-            self.watches.insert(path.to_path_buf());
+            // Watch the containing directory so replacing a watched file, or
+            // deleting and recreating a mapped directory, cannot lose its watch.
+            let watch_path = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(path);
             self.watcher
-                .watch(path, RecursiveMode::Recursive)
-                .map_err(io::Error::other)
+                .watch(watch_path, RecursiveMode::Recursive)
+                .map_err(io::Error::other)?;
+            self.watches.insert(watch_path.to_path_buf());
+            Ok(())
         }
     }
 
     fn unwatch(&mut self, path: &Path) -> io::Result<()> {
-        self.watches.remove(path);
-        self.watcher.unwatch(path).map_err(io::Error::other)
+        // Removing a directory invalidates all watches below it. Keeping those
+        // entries would suppress registration when the directory is recreated.
+        let removed: Vec<_> = self
+            .watches
+            .iter()
+            .filter(|watched| watched.starts_with(path))
+            .cloned()
+            .collect();
+        for watched in removed {
+            self.watches.remove(&watched);
+            let _ = self.watcher.unwatch(&watched);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_watch_can_be_retried_after_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("missing");
+        let path = parent.join("nested");
+        let mut backend = StdBackend::new().unwrap();
+        assert!(backend.watch(&path).is_err());
+        assert!(!backend.watches.contains(&parent));
+        fs_err::create_dir_all(&path).unwrap();
+        backend.watch(&path).unwrap();
+        assert!(backend.watches.contains(&parent));
+    }
+
+    #[test]
+    fn removing_parent_forgets_descendant_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("packages");
+        let child = parent.join("nested/leaf");
+        fs_err::create_dir_all(&child).unwrap();
+        let mut backend = StdBackend::new().unwrap();
+        backend.watch(&child).unwrap();
+        fs_err::remove_dir_all(&parent).unwrap();
+        backend.unwatch(&parent).unwrap();
+        assert!(backend.watches.is_empty());
+        fs_err::create_dir_all(&child).unwrap();
+        backend.watch(&child).unwrap();
+        assert!(backend.watches.contains(child.parent().unwrap()));
     }
 }

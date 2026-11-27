@@ -13,6 +13,84 @@ use crate::rojo_test::{
 use librojo::web_api::{SerializeResponse, SocketPacketType};
 
 #[test]
+fn deleting_and_recreating_nested_directories_keeps_serving() {
+    run_serve_test("scripts", |session, _| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let packages = session.path().join("src/Packages");
+        let nested = packages.join("_Index/dependency/nested");
+        let wait_for_module = |present: bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let response = session.get_api_read(root_id).unwrap();
+                let found = response
+                    .instances
+                    .values()
+                    .any(|instance| instance.name == "ChurnProbe");
+                if found == present {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "tree did not converge"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        };
+
+        for _ in 0..10 {
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(nested.join("ChurnProbe.luau"), "return 1").unwrap();
+            wait_for_module(true);
+            // Delete all parents at once while notifications are still queued.
+            fs::remove_dir_all(&packages).unwrap();
+            for i in 0..25 {
+                let path = session.path().join(format!("src/temporary{i}.luau"));
+                fs::write(&path, "return 2").unwrap();
+                fs::remove_file(&path).unwrap();
+            }
+            wait_for_module(false);
+        }
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("ChurnProbe.luau"), "return 3").unwrap();
+        wait_for_module(true);
+        session.get_api_rojo().unwrap();
+    });
+}
+
+#[test]
+fn recreating_a_mapped_directory_restores_watching() {
+    run_serve_test("scripts", |session, _| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let source = session.path().join("src");
+        fs::remove_dir_all(&source).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        session.get_api_rojo().unwrap();
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("Recreated.luau"), "return 1").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let response = session.get_api_read(root_id).unwrap();
+            if response
+                .instances
+                .values()
+                .any(|instance| instance.name == "Recreated")
+            {
+                assert!(!response
+                    .instances
+                    .values()
+                    .any(|instance| instance.name == "foo"));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recreated path was not watched"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    });
+}
+
+#[test]
 fn rejects_dns_rebinding_requests() {
     run_serve_test("empty", |session, _redactions| {
         let port = session.port();

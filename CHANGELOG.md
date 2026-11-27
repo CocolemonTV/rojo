@@ -8,6 +8,8 @@ Use the following format:
 ```
 ## Unreleased
 
+* Fixed serve crashes when filesystem events arrive after files or directory trees have been removed, and stale watches after directory recreation.
+
 * Made a change to Rojo ([#0000])
 
 [#0000]:  https://github.com/rojo-rbx/rojo/pull/0000

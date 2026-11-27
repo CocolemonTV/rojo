@@ -135,7 +135,8 @@ impl TestServeSession {
     pub fn wait_to_come_online(&mut self) -> ServerInfoResponse {
         const BASE_DURATION_MS: f32 = 30.0;
         const EXP_BACKOFF_FACTOR: f32 = 1.3;
-        const MAX_TRIES: u32 = 5;
+        // Cold filesystem watcher startup on macOS can exceed one second.
+        const MAX_TRIES: u32 = 15;
 
         for i in 1..=MAX_TRIES {
             match self.rojo_process.0.try_wait() {

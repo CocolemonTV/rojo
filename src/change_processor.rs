@@ -2,7 +2,7 @@ use crossbeam_channel::{select, Receiver, RecvError, Sender};
 use jod_thread::JoinHandle;
 use memofs::{IoResultExt, Vfs, VfsEvent};
 use rbx_dom_weak::types::{Ref, Variant};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{
     fs,
     sync::{Arc, Mutex},
@@ -161,23 +161,15 @@ impl JobThreadContext {
         log::trace!("Vfs event: {:?}", event);
 
         // Update the VFS immediately with the event.
-        self.vfs
-            .commit_event(&event)
-            .expect("Error applying VFS change");
+        if let Err(err) = self.vfs.commit_event(&event) {
+            log::warn!("Error applying VFS event {:?}: {}", event, err);
+        }
 
         // For a given VFS event, we might have many changes to different parts
         // of the tree. Calculate and apply all of these changes.
         let applied_patches = match event {
-            VfsEvent::Create(path) | VfsEvent::Write(path) => {
-                self.apply_patches(self.vfs.canonicalize(&path).unwrap())
-            }
-            VfsEvent::Remove(path) => {
-                // MemoFS does not track parent removals yet, so we can canonicalize
-                // the parent path safely and then append the removed path's file name.
-                let parent = path.parent().unwrap();
-                let file_name = path.file_name().unwrap();
-                let parent_normalized = self.vfs.canonicalize(parent).unwrap();
-                self.apply_patches(parent_normalized.join(file_name))
+            VfsEvent::Create(path) | VfsEvent::Write(path) | VfsEvent::Remove(path) => {
+                self.apply_patches(self.existing_event_ancestor(&path))
             }
             _ => {
                 log::warn!("Unhandled VFS event: {:?}", event);
@@ -188,6 +180,47 @@ impl JobThreadContext {
         // Notify anyone listening to the message queue about the changes we
         // just made.
         self.message_queue.push_messages(&applied_patches);
+    }
+
+    fn existing_event_ancestor(&self, path: &Path) -> PathBuf {
+        // Watcher events describe the past. A formatter or package manager may
+        // have removed the path and several parents before we receive them.
+        // Resnapshot the surviving ancestor so deleted siblings disappear too.
+        let mut missing_ancestor = None;
+        for ancestor in path.ancestors() {
+            match self.vfs.canonicalize(ancestor) {
+                Ok(normalized) => {
+                    if let Some(missing) = missing_ancestor {
+                        // A project's directory need not itself be indexed (only
+                        // its project file and mapped paths may be). In that case,
+                        // start at the highest deleted path below it.
+                        if self
+                            .tree
+                            .lock()
+                            .unwrap()
+                            .get_ids_at_path(&normalized)
+                            .is_empty()
+                        {
+                            if let Ok(suffix) = Path::strip_prefix(missing, ancestor) {
+                                return normalized.join(suffix);
+                            }
+                        }
+                    }
+                    return normalized;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    missing_ancestor = Some(ancestor);
+                    log::debug!("VFS event path has disappeared: {}", ancestor.display());
+                }
+                Err(err) => {
+                    log::warn!("Cannot canonicalize {}: {}", ancestor.display(), err);
+                }
+            }
+        }
+
+        // Even if no ancestor is accessible, the tree may still know this path.
+        // apply_patches can walk that index without requiring filesystem access.
+        path.to_owned()
     }
 
     fn handle_tree_event(&self, patch_set: PatchSet) {
@@ -295,9 +328,13 @@ impl JobThreadContext {
 }
 
 fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<AppliedPatchSet> {
-    let metadata = tree
-        .get_metadata(id)
-        .expect("metadata missing for instance present in tree");
+    let metadata = match tree.get_metadata(id) {
+        Some(metadata) => metadata,
+        None => {
+            log::debug!("Instance {:?} was already removed by an earlier patch", id);
+            return None;
+        }
+    };
 
     let instigating_source = match &metadata.instigating_source {
         Some(path) => path,
@@ -382,4 +419,45 @@ fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<
     };
 
     Some(applied_patch_set)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::InstanceContext;
+
+    #[test]
+    fn delayed_events_after_directory_removal_converge() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let nested = root.join("packages/index/dependency");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("init.luau");
+        fs::write(&file, "return 1").unwrap();
+
+        let vfs = Vfs::new_default().unwrap();
+        vfs.set_watch_enabled(false);
+        let snapshot = snapshot_from_vfs(&InstanceContext::default(), &vfs, &root)
+            .unwrap()
+            .unwrap();
+        let context = JobThreadContext {
+            tree: Arc::new(Mutex::new(RojoTree::new(snapshot))),
+            vfs: Arc::new(vfs),
+            message_queue: Arc::new(MessageQueue::new()),
+        };
+
+        for _ in 0..10 {
+            fs::remove_dir_all(root.join("packages")).unwrap();
+            // Each event was queued before its path (and parents) disappeared.
+            context.handle_vfs_event(VfsEvent::Create(file.clone()));
+            context.handle_vfs_event(VfsEvent::Write(file.clone()));
+            context.handle_vfs_event(VfsEvent::Remove(file.clone()));
+            assert!(context.tree.lock().unwrap().root().children().is_empty());
+
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(&file, "return 2").unwrap();
+            context.handle_vfs_event(VfsEvent::Create(file.clone()));
+            assert_eq!(context.tree.lock().unwrap().get_ids_at_path(&file).len(), 1);
+        }
+    }
 }
