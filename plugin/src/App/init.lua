@@ -19,6 +19,7 @@ local strict = require(Plugin.strict)
 local Dictionary = require(Plugin.Dictionary)
 local ServeSession = require(Plugin.ServeSession)
 local ApiContext = require(Plugin.ApiContext)
+local ConnectionControl = require(Plugin.ConnectionControl)
 local PatchSet = require(Plugin.PatchSet)
 local PatchTree = require(Plugin.PatchTree)
 local preloadAssets = require(Plugin.preloadAssets)
@@ -149,9 +150,25 @@ function App:init()
 			end
 		end)
 
-		self:tryAutoReconnect():andThen(function(didReconnect)
-			if not didReconnect then
-				self:checkSyncReminder()
+		self.connectionControl = ConnectionControl.new(
+			game:GetService("TestService"),
+			Version.display(Config.version),
+			function(command, host, port)
+				self:handleControlCommand(command, host, port)
+			end
+		)
+		self.autoConnectThread = task.defer(function()
+			local firstProbe = true
+			while not self.unloaded do
+				local _, didConnect = self:tryAutoConnect():await()
+				if self.unloaded then
+					return
+				end
+				if firstProbe and not didConnect then
+					self:checkSyncReminder()
+				end
+				firstProbe = false
+				task.wait(2)
 			end
 		end)
 	end
@@ -174,7 +191,17 @@ function App:init()
 end
 
 function App:willUnmount()
+	self.unloaded = true
+	if self.autoConnectThread then
+		task.cancel(self.autoConnectThread)
+	end
+	if self.autoConnectProbe then
+		self.autoConnectProbe:cancel()
+	end
 	self:endSession()
+	if self.connectionControl then
+		self.connectionControl:destroy()
+	end
 
 	self.waypointConnection:Disconnect()
 	self.confirmationBindable:Destroy()
@@ -386,8 +413,10 @@ function App:releaseSyncLock()
 	Log.trace("Could not relase sync lock because it is owned by {}", lock.Value)
 end
 
-function App:findActiveServer()
-	local host, port = self:getHostAndPort()
+function App:findActiveServer(host, port)
+	if not host then
+		host, port = self:getHostAndPort()
+	end
 	local baseUrl = if string.find(host, "^https?://")
 		then string.format("%s:%s", host, port)
 		else string.format("http://%s:%s", host, port)
@@ -395,41 +424,47 @@ function App:findActiveServer()
 	Log.trace("Checking for active sync server at {}", baseUrl)
 
 	local apiContext = ApiContext.new(baseUrl)
-	return apiContext:connect():andThen(function(serverInfo)
-		apiContext:disconnect()
-		return serverInfo, host, port
-	end)
+	return apiContext
+		:connect()
+		:andThen(function(serverInfo)
+			apiContext:disconnect()
+			return serverInfo, host, port
+		end)
+		:catch(function(err)
+			apiContext:disconnect()
+			return Promise.reject(err)
+		end)
 end
 
-function App:tryAutoReconnect()
-	if not Settings:get("autoReconnect") then
+function App:tryAutoConnect()
+	if self.unloaded or self.serveSession or not Settings:get("autoConnect") or not self:isSyncLockAvailable() then
 		return Promise.resolve(false)
 	end
 
-	local priorSyncInfo = self:getPriorSyncInfo()
-	if not priorSyncInfo.projectName then
-		Log.trace("No prior sync info found, skipping auto-reconnect")
-		return Promise.resolve(false)
-	end
-
-	return self:findActiveServer()
+	local generation = self.connectionGeneration
+	local port = tostring(Settings:get("autoConnectPort"))
+	self.autoConnectProbe = self:findActiveServer("localhost", port)
 		:andThen(function(serverInfo)
-			-- change
-			if serverInfo.projectName == priorSyncInfo.projectName then
-				Log.trace("Auto-reconnect found matching server, reconnecting...")
-				self:addNotification({
-					text = `Auto-reconnect discovered project '{serverInfo.projectName}'...`,
-				})
-				self:startSession()
-				return true
+			if
+				self.unloaded
+				or self.serveSession
+				or generation ~= self.connectionGeneration
+				or not Settings:get("autoConnect")
+			then
+				return false
 			end
-			Log.trace("Auto-reconnect found different server, not reconnecting")
-			return false
+			if not ConnectionControl.matchesPlace(serverInfo.projectName, game.Name) then
+				return false
+			end
+			self.setHost("localhost")
+			self.setPort(port)
+			self:startSession()
+			return true
 		end)
 		:catch(function()
-			Log.trace("Auto-reconnect did not find a server, not reconnecting")
 			return false
 		end)
+	return self.autoConnectProbe
 end
 
 function App:checkSyncReminder()
@@ -600,7 +635,39 @@ function App:useRunningConnectionInfo()
 	self.setPort(port)
 end
 
+function App:finishControlCommand(result)
+	if self.pendingControlCommand then
+		self.connectionControl:result(result)
+		self.pendingControlCommand = nil
+	end
+end
+
+function App:handleControlCommand(command, host, port)
+	if command == "disconnect" then
+		self:endSession()
+		self:finishControlCommand("error: canceled by disconnect")
+		self.connectionControl:setStatus("disconnected")
+		self.connectionControl:result("ok: disconnected")
+		return
+	end
+	if command == "resync" and not self.serveSession then
+		error("Cannot resync while disconnected", 0)
+	end
+	self:endSession()
+	if command == "connect" then
+		self.setHost(host)
+		self.setPort(port)
+	end
+	self.pendingControlCommand = command
+	self.connectionControl:result("pending: " .. command)
+	self:startSession()
+end
+
 function App:startSession()
+	if self.serveSession or self.unloaded then
+		return
+	end
+	self.connectionGeneration = (self.connectionGeneration or 0) + 1
 	local claimedLock, priorOwner = self:claimSyncLock()
 	if not claimedLock then
 		local msg = string.format("Could not sync because user '%s' is already syncing", tostring(priorOwner))
@@ -615,6 +682,10 @@ function App:startSession()
 			errorMessage = msg,
 			toolbarIcon = Assets.Images.PluginButtonWarning,
 		})
+		if self.connectionControl then
+			self.connectionControl:setStatus("error: " .. msg)
+			self:finishControlCommand("error: " .. msg)
+		end
 
 		return
 	end
@@ -644,6 +715,9 @@ function App:startSession()
 		})
 	end)
 	self.cleanupPostcommit = serveSession:hookPostcommit(function(patch, instanceMap, unappliedPatch)
+		if self.connectionControl then
+			self.connectionControl:didSync()
+		end
 		local now = DateTime.now().UnixTimestamp
 		self:setState(function(prevState)
 			local oldPatchData = prevState.patchData
@@ -671,6 +745,24 @@ function App:startSession()
 	end)
 
 	serveSession:onStatusChanged(function(status, details)
+		if self.connectionControl then
+			local address = ("%s:%s"):format(host, port)
+			if status == ServeSession.Status.Connected then
+				self.connectionControl:setStatus("connected", details, address)
+				self.connectionControl:didSync()
+				self:finishControlCommand("ok: " .. (self.pendingControlCommand or "connected"))
+			elseif status == ServeSession.Status.Disconnected then
+				local result = if details then "error: " .. tostring(details) else "disconnected"
+				self.connectionControl:setStatus(result)
+				self:finishControlCommand(if details then result else "ok: disconnected")
+			else
+				self.connectionControl:setStatus(
+					if status == ServeSession.Status.Reconnecting then "reconnecting" else "connecting",
+					serveSession.__projectName,
+					address
+				)
+			end
+		end
 		if status == ServeSession.Status.Connecting then
 			if self.dismissSyncReminder then
 				self.dismissSyncReminder()
@@ -745,6 +837,9 @@ function App:startSession()
 	end)
 
 	serveSession:setConfirmCallback(function(instanceMap, patch, serverInfo, isReconnect, sameProject)
+		if self.connectionControl then
+			self.connectionControl:setStatus("connecting", serverInfo.projectName, ("%s:%s"):format(host, port))
+		end
 		if isReconnect and sameProject then
 			Log.trace("Accepting recovery sync for the previously connected project")
 			return "Accept"
@@ -752,6 +847,9 @@ function App:startSession()
 		-- Recovering into another project always needs a decision, even when
 		-- the normal confirmation preference would accept the initial patch.
 		if not isReconnect then
+			if ConnectionControl.matchesPlace(serverInfo.projectName, game.Name) then
+				return "Accept"
+			end
 			if PatchSet.isEmpty(patch) then
 				Log.trace("Accepting patch without confirmation because it is empty")
 				return "Accept"
@@ -818,6 +916,9 @@ function App:startSession()
 		self:setState({
 			connectingText = "Computing diff view...",
 		})
+		if self.pendingControlCommand then
+			self.connectionControl:result("pending: confirmation required")
+		end
 		self:setState({
 			appStatus = AppStatus.Confirming,
 			patchTree = PatchTree.build(patch, instanceMap, { "Property", "Current", "Incoming" }),
@@ -843,6 +944,7 @@ function App:startSession()
 end
 
 function App:endSession()
+	self.connectionGeneration = (self.connectionGeneration or 0) + 1
 	if self.serveSession == nil then
 		return
 	end

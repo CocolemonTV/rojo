@@ -1,5 +1,23 @@
 return function()
 	local Version = require(script.Parent.Version)
+	local Config = require(script.Parent.Config)
+
+	it("does not advertise upstream releases for pipeline builds", function()
+		local originalVersion = Config.version
+		local originalRetrieve = Version.retrieveLatestCompatible
+		local queried = false
+		Config.version = { 7, 7, 1, "-pipeline.2" }
+		Version.retrieveLatestCompatible = function()
+			queried = true
+			return { version = { 7, 7, 1 }, publishedUnixTimestamp = 0 }
+		end
+		local ok, message = pcall(Version.getUpdateMessage)
+		Config.version = originalVersion
+		Version.retrieveLatestCompatible = originalRetrieve
+		expect(ok).to.equal(true)
+		expect(message).to.equal(nil)
+		expect(queried).to.equal(false)
+	end)
 
 	it("should compare equal versions", function()
 		expect(Version.compare({ 1, 2, 3 }, { 1, 2, 3 })).to.equal(0)

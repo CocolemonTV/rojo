@@ -37,6 +37,7 @@ local function evaluate(path, scriptNode, additions)
 		script = scriptNode,
 		task = task,
 		game = {
+			Name = "RecoveryTest.rbxl",
 			GetService = function()
 				return {}
 			end,
@@ -152,6 +153,7 @@ register("ApiContext", {
 		return {}
 	end,
 })
+register("ConnectionControl", evaluate("plugin/src/ConnectionControl.lua", plugin.ConnectionControl))
 local confirmation
 local fakeSession = {
 	setUpdateLoadingTextCallback = noop,
@@ -201,6 +203,46 @@ end
 settings:set("confirmationBehavior", priorBehavior)
 assert(prompts == 5)
 print("PASS same-project recovery skips confirmation; different-project recovery prompts for all 5 preferences")
+
+settings:set("confirmationBehavior", "Always")
+assert(confirmation({}, {}, { projectName = "RecoveryTest" }, false, false) == "Accept")
+settings:set("confirmationBehavior", priorBehavior)
+assert(prompts == 5)
+print("PASS initial sync accepts the matching place even with Always confirmation")
+
+register("App", function()
+	return { component = appClass }
+end)
+register("ConnectionSettings", evaluate("plugin/src/ConnectionSettings.lua", plugin.ConnectionSettings))
+register("Http", {})
+register("Version", evaluate("plugin/src/Version.lua", plugin.Version))
+for _, spec in { "App/autoConnect", "ConnectionSettings", "Version" } do
+	local setup, teardown
+	local specNode = if spec == "App/autoConnect" then plugin.App["autoConnect.spec"] else plugin[spec .. ".spec"]
+	local run = evaluate("plugin/src/" .. spec .. ".spec.lua", specNode, {
+		beforeEach = function(callback)
+			setup = callback
+		end,
+		afterEach = function(callback)
+			teardown = callback
+		end,
+		it = function(name, callback)
+			if setup then
+				setup()
+			end
+			local ok, err = pcall(callback)
+			if teardown then
+				teardown()
+			end
+			assert(ok, name .. ": " .. tostring(err))
+			print("PASS " .. name)
+		end,
+		expect = function(value)
+			return Expectation.new(value)
+		end,
+	})
+	run()
+end
 
 local function signal()
 	local listeners = {}

@@ -13,6 +13,8 @@ local defaultSettings = {
 	openScriptsExternally = false,
 	twoWaySync = false,
 	autoReconnect = true,
+	autoConnect = true,
+	autoConnectPort = 34872,
 	showNotifications = true,
 	enableSyncFallback = true,
 	syncReminderMode = "Notify" :: "None" | "Notify" | "Fullscreen",
@@ -36,6 +38,7 @@ Settings._updateListeners = {}
 Settings._bindings = {}
 
 if plugin then
+	require(script.Parent.ConnectionSettings).migrate(plugin)
 	for name, defaultValue in pairs(Settings._values) do
 		local savedValue = plugin:GetSetting("Rojo_" .. name)
 

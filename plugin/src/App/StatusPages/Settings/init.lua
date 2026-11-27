@@ -95,10 +95,18 @@ function SettingsPage:render()
 			contentSize = self.contentSize,
 			transparency = self.props.transparency,
 		}, {
+			AutoConnect = e(Setting, {
+				id = "autoConnect",
+				name = "Auto Connect",
+				description = "Probe localhost every 2 seconds and sync when the project matches this place",
+				transparency = self.props.transparency,
+				layoutOrder = layoutIncrement(),
+			}),
+
 			AutoReconnect = e(Setting, {
 				id = "autoReconnect",
 				name = "Auto Reconnect",
-				description = "Retry dropped connections automatically, and reconnect to the last project on place open",
+				description = "Retry dropped connections automatically",
 				transparency = self.props.transparency,
 				layoutOrder = layoutIncrement(),
 			}),

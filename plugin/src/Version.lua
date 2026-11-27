@@ -210,6 +210,12 @@ function Version.retrieveLatestCompatible(options: {
 end
 
 function Version.getUpdateMessage(): string?
+	-- Upstream releases do not contain the local pipeline fixes. Fork upgrades
+	-- are installed deliberately rather than advertised as compatible updates.
+	if Config.version[4] and Config.version[4]:match("^%-pipeline%.") then
+		return
+	end
+
 	if not Settings:get("checkForUpdates") then
 		return
 	end
